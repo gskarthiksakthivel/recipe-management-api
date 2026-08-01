@@ -1,0 +1,13 @@
+target/
+.idea/
+.claude/
+*.iml
+.classpath
+.project
+.settings/
+*.class
+*.jar
+*.war
+*.log
+.env
+*.env.local

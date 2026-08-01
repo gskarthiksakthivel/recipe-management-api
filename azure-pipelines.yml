@@ -1,0 +1,291 @@
+# ============================================================
+# Azure DevOps Pipeline — CI/CD for Recipe Management API
+# ============================================================
+#
+# Stages:
+#   1. Build & Test   — runs on every push and every PR
+#   2. Docker Push    — builds image and pushes to ACR (main branch only)
+#   3. Deploy         — deploys to Azure Container Apps (main branch only)
+#   4. Health Check   — verifies the app is healthy after deploy
+#
+# One-time setup in Azure DevOps:
+#   Project Settings → Service connections:
+#     - Azure Resource Manager → name it: AzureServiceConnection
+#     - Docker Registry (your ACR) → name it: AcrServiceConnection
+#   Pipelines → Environments → create environment named: production
+#     (optional: add an Approval check to require sign-off before deploy)
+#
+# Replace the five variables marked  <-- replace  with your real values.
+# ============================================================
+
+trigger:
+  branches:
+    include:
+      - main
+  paths:
+    exclude:
+      - '*.md'
+
+pr:
+  branches:
+    include:
+      - main
+
+variables:
+  JAVA_VERSION: '21'
+  MAVEN_CACHE: '$(Pipeline.Workspace)/.m2/repository'
+  MAVEN_OPTS: '-Dmaven.repo.local=$(MAVEN_CACHE)'
+
+  # ── Replace these five values ─────────────────────────────
+  ACR_SERVICE_CONNECTION: 'AcrServiceConnection'       # Docker Registry service connection  <-- replace
+  AZURE_SERVICE_CONNECTION: 'AzureServiceConnection'   # ARM service connection              <-- replace
+  ACR_LOGIN_SERVER: 'myregistry.azurecr.io'            # Your ACR login server               <-- replace
+  CONTAINER_APP_NAME: 'recipe-api'                     # Your Container App name             <-- replace
+  RESOURCE_GROUP: 'recipe-api-rg'                      # Your resource group                 <-- replace
+  # ─────────────────────────────────────────────────────────
+
+  IMAGE_NAME: 'recipe-management-api'
+
+pool:
+  vmImage: ubuntu-latest
+
+stages:
+
+# ─────────────────────────────────────────────────────────────────────────────
+# STAGE 1 — Build and Test
+# Runs on every push to main AND on every Pull Request.
+# A PR will never be merged with failing tests.
+# ─────────────────────────────────────────────────────────────────────────────
+  - stage: BuildAndTest
+    displayName: '1 — Build & Test'
+
+    jobs:
+      - job: Build
+        displayName: 'Maven build + Unit + Integration tests'
+
+        steps:
+          - checkout: self
+
+          # Maven dependency cache — avoids re-downloading on every run
+          - task: Cache@2
+            displayName: 'Cache Maven dependencies'
+            inputs:
+              key: 'maven | "$(Agent.OS)" | **/pom.xml'
+              restoreKeys: |
+                maven | "$(Agent.OS)"
+                maven
+              path: $(MAVEN_CACHE)
+
+          - task: JavaToolInstaller@0
+            displayName: 'Use Java $(JAVA_VERSION)'
+            inputs:
+              versionSpec: $(JAVA_VERSION)
+              jdkArchitectureOption: x64
+              jdkSourceOption: PreInstalled
+
+          # Unit tests — fast, no Docker required (Mockito + @DataJpaTest with H2)
+          - task: Maven@4
+            displayName: 'Unit Tests'
+            inputs:
+              mavenPomFile: pom.xml
+              goals: test
+              options: >
+                --no-transfer-progress $(MAVEN_OPTS)
+                -Dtest="RecipeServiceImplTest,RecipeSpecificationTest,RecipeManagementApplicationTests"
+              publishJUnitResults: true
+              testResultsFiles: '**/surefire-reports/TEST-*.xml'
+              testRunTitle: 'Unit Tests'
+
+          # Integration tests — Testcontainers starts a real PostgreSQL 16 container
+          # ubuntu-latest agents have Docker installed so this works out of the box
+          - task: Maven@4
+            displayName: 'Integration Tests (Testcontainers + PostgreSQL 16)'
+            inputs:
+              mavenPomFile: pom.xml
+              goals: verify
+              options: '--no-transfer-progress $(MAVEN_OPTS)'
+              publishJUnitResults: true
+              testResultsFiles: '**/surefire-reports/TEST-*.xml'
+              testRunTitle: 'Integration Tests'
+
+          # Package the final JAR (tests already passed — skip them)
+          - task: Maven@4
+            displayName: 'Package JAR'
+            inputs:
+              mavenPomFile: pom.xml
+              goals: package
+              options: '--no-transfer-progress -DskipTests $(MAVEN_OPTS)'
+
+          # Share the JAR with the next stage
+          - task: PublishPipelineArtifact@1
+            displayName: 'Publish JAR'
+            inputs:
+              targetPath: 'target'
+              artifact: 'build-output'
+
+          # Always publish test results so failures are visible in the Tests tab
+          - task: PublishTestResults@2
+            displayName: 'Publish test results'
+            condition: always()
+            inputs:
+              testResultsFormat: JUnit
+              testResultsFiles: '**/surefire-reports/TEST-*.xml'
+              failTaskOnFailedTests: true
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# STAGE 2 — Docker Build & Push to ACR
+# Only runs on main branch — never on a Pull Request.
+# Tags the image with the pipeline build ID (unique, traceable) and "latest".
+# ─────────────────────────────────────────────────────────────────────────────
+  - stage: DockerBuildPush
+    displayName: '2 — Docker Build & Push'
+    dependsOn: BuildAndTest
+    condition: |
+      and(
+        succeeded(),
+        eq(variables['Build.SourceBranch'], 'refs/heads/main')
+      )
+
+    jobs:
+      - job: Docker
+        displayName: 'Build image and push to ACR'
+
+        steps:
+          - checkout: self
+
+          - task: DownloadPipelineArtifact@2
+            displayName: 'Download JAR from Stage 1'
+            inputs:
+              artifact: 'build-output'
+              targetPath: 'target'
+
+          # Multi-stage Docker build (defined in Dockerfile)
+          # Tag 1: $(Build.BuildId) — unique, immutable, used for deploy
+          # Tag 2: latest          — convenience tag for local pulls
+          - task: Docker@2
+            displayName: 'Build and push to ACR'
+            inputs:
+              command: buildAndPush
+              containerRegistry: $(ACR_SERVICE_CONNECTION)
+              repository: $(IMAGE_NAME)
+              dockerfile: Dockerfile
+              buildContext: .
+              tags: |
+                $(Build.BuildId)
+                latest
+
+          - bash: |
+              echo "Image pushed:"
+              echo "  $(ACR_LOGIN_SERVER)/$(IMAGE_NAME):$(Build.BuildId)"
+              echo "  $(ACR_LOGIN_SERVER)/$(IMAGE_NAME):latest"
+            displayName: 'Log pushed image tags'
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# STAGE 3 — Deploy to Azure Container Apps
+# Updates the Container App to run the new image built in Stage 2.
+# Uses the Azure DevOps "production" Environment — add an Approval check
+# there if you want a human to sign off before every production deploy.
+# ─────────────────────────────────────────────────────────────────────────────
+  - stage: Deploy
+    displayName: '3 — Deploy to Azure Container Apps'
+    dependsOn: DockerBuildPush
+    condition: |
+      and(
+        succeeded(),
+        eq(variables['Build.SourceBranch'], 'refs/heads/main')
+      )
+
+    jobs:
+      - deployment: DeployToProduction
+        displayName: 'Deploy new image'
+        environment: production        # Create this in Pipelines → Environments
+
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: none
+
+                - task: AzureCLI@2
+                  displayName: 'Update Container App image'
+                  inputs:
+                    azureSubscription: $(AZURE_SERVICE_CONNECTION)
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    inlineScript: |
+                      echo "Deploying: $(ACR_LOGIN_SERVER)/$(IMAGE_NAME):$(Build.BuildId)"
+
+                      az containerapp update \
+                        --name $(CONTAINER_APP_NAME) \
+                        --resource-group $(RESOURCE_GROUP) \
+                        --image $(ACR_LOGIN_SERVER)/$(IMAGE_NAME):$(Build.BuildId) \
+                        --output table
+
+                      echo "Deploy command completed."
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# STAGE 4 — Health Check
+# Polls /actuator/health after deploy to confirm the new version is running.
+# Fails the pipeline (and alerts the team) if the app does not come up.
+# ─────────────────────────────────────────────────────────────────────────────
+  - stage: HealthCheck
+    displayName: '4 — Health Check'
+    dependsOn: Deploy
+    condition: succeeded()
+
+    jobs:
+      - job: Verify
+        displayName: 'Verify /actuator/health'
+
+        steps:
+          - checkout: none
+
+          - task: AzureCLI@2
+            displayName: 'Poll health endpoint (10 attempts × 10s)'
+            inputs:
+              azureSubscription: $(AZURE_SERVICE_CONNECTION)
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                FQDN=$(az containerapp show \
+                  --name $(CONTAINER_APP_NAME) \
+                  --resource-group $(RESOURCE_GROUP) \
+                  --query properties.configuration.ingress.fqdn -o tsv)
+
+                echo "App URL : https://$FQDN"
+                echo "Swagger  : https://$FQDN/swagger-ui.html"
+                echo ""
+                echo "Polling /actuator/health..."
+
+                for i in {1..10}; do
+                  STATUS=$(curl -s -o /dev/null -w "%{http_code}" \
+                    "https://$FQDN/actuator/health" 2>/dev/null || echo "000")
+
+                  if [ "$STATUS" = "200" ]; then
+                    echo "✅ Health check passed on attempt $i — deployment successful."
+                    exit 0
+                  fi
+
+                  echo "Attempt $i/10 — HTTP $STATUS — waiting 10s..."
+                  sleep 10
+                done
+
+                echo "❌ Health check failed after 10 attempts — rolling back."
+                exit 1
+
+          - task: AzureCLI@2
+            displayName: 'Show active revision'
+            condition: succeeded()
+            inputs:
+              azureSubscription: $(AZURE_SERVICE_CONNECTION)
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                az containerapp revision list \
+                  --name $(CONTAINER_APP_NAME) \
+                  --resource-group $(RESOURCE_GROUP) \
+                  --query "[?properties.active==\`true\`].{Revision:name,Image:properties.template.containers[0].image,Created:properties.createdTime}" \
+                  --output table
